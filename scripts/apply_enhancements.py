@@ -61,6 +61,8 @@ _SOUND_STOP = os.getenv("SOUND_STOP", "Submarine")
 _SOUND_DONE = os.getenv("SOUND_DONE", "Glass")
 _SOUND_ERROR = os.getenv("SOUND_ERROR", "Basso")
 _SOUND_WARNING = os.getenv("SOUND_WARNING", "Funk")
+# 开始提示音延迟：蓝牙麦克风需要 300ms 等 HFP 切换；内置麦克风自动不延迟
+_SOUND_START_DELAY_MS = int(os.getenv("SOUND_START_DELAY_MS", "300"))
 _SOUND_FOR_STATE = {
     InputState.RECORDING: _SOUND_START,            # 开始录音
     InputState.RECORDING_TRANSLATE: _SOUND_START,
@@ -73,15 +75,34 @@ _SOUND_FOR_STATE = {
     InputState.WARNING: _SOUND_WARNING,            # 警告（如录音过短）
 }
 
+_sound_proc_lock = threading.Lock()
+_current_sound_proc = None
 
-def _play_sound(name: str) -> None:
-    """异步播放 macOS 系统提示音，失败时静默忽略。"""
+
+def _play_sound(name: str, delay_ms: int = 0) -> None:
+    """异步播放 macOS 系统提示音，失败时静默忽略；delay_ms > 0 时延迟播放。"""
+    def _play_now() -> None:
+        global _current_sound_proc
+        try:
+            with _sound_proc_lock:
+                if _current_sound_proc is not None and _current_sound_proc.poll() is None:
+                    try:
+                        _current_sound_proc.kill()
+                    except Exception:
+                        pass
+                _current_sound_proc = subprocess.Popen(
+                    ["afplay", f"/System/Library/Sounds/{name}.aiff"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+
     try:
-        subprocess.Popen(
-            ["afplay", f"/System/Library/Sounds/{name}.aiff"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        if delay_ms and delay_ms > 0:
+            threading.Timer(delay_ms / 1000.0, _play_now).start()
+        else:
+            _play_now()
     except Exception:
         pass'''
 
@@ -125,7 +146,7 @@ EDITS = [
     ),
     dict(
         file="main.py",
-        marker="_play_state_sound",
+        marker="_start_sound_delay_ms",
         old='    def _on_state_change(self, new_state: InputState):\n'
             '        self._current_state = new_state\n'
             '        self._notify_status()',
@@ -134,6 +155,15 @@ EDITS = [
             '        self._current_state = new_state\n'
             '        self._notify_status()\n'
             '        self._play_state_sound(prev_state, new_state)\n'
+            '\n'
+            '    def _start_sound_delay_ms(self) -> int:\n'
+            '        """蓝牙麦克风延迟提示音（等 HFP 切换）；内置麦克风不延迟。"""\n'
+            '        try:\n'
+            '            if self.audio_recorder.is_bluetooth_input():\n'
+            '                return max(0, _SOUND_START_DELAY_MS)\n'
+            '        except Exception:\n'
+            '            pass\n'
+            '        return 0\n'
             '\n'
             '    def _play_state_sound(self, prev_state: InputState, new_state: InputState):\n'
             '        """根据状态变化播放提示音：开始 / 处理中 / 完成 / 错误。"""\n'
@@ -148,7 +178,14 @@ EDITS = [
             '            return\n'
             '        sound = _SOUND_FOR_STATE.get(new_state)\n'
             '        if sound:\n'
-            '            _play_sound(sound)',
+            '            start_states = (\n'
+            '                InputState.RECORDING,\n'
+            '                InputState.RECORDING_TRANSLATE,\n'
+            '                InputState.RECORDING_KIMI,\n'
+            '                InputState.DOUBAO_STREAMING,\n'
+            '            )\n'
+            '            delay = self._start_sound_delay_ms() if new_state in start_states else 0\n'
+            '            _play_sound(sound, delay_ms=delay)',
         desc="_on_state_change hook + _play_state_sound()",
     ),
     # ---- src/keyboard/listener.py ----
@@ -690,7 +727,252 @@ EDITS = [
             "        start_inbox(local_processor)\n"
             "        assistant.run()\n",
         desc="hub: backfill transcript log + start the inbox server",
+    ),    # ---- 机器类型检测 + 麦克风优先级（MacBook Air 内置 mic；蓝牙耳机优先；提示音延迟按设备）----
+    dict(
+        file="src/audio/recorder.py",
+        marker="_detect_machine_model",
+        old='''# 允许的设备关键字（按优先级从高到低）
+# 只允许这些设备，其他设备不使用
+ALLOWED_DEVICE_KEYWORDS = [
+    "dji mic",                # DJI Mic 系列无线麦克风（最高优先级）
+    "wireless mic",           # DJI Wireless Mic 等无线麦克风
+    "external microphone",    # 外接麦克风/耳机
+    "macbook pro microphone", # 内置麦克风
+    "airpods",                # AirPods 蓝牙耳机
+]
+''',
+        new='''# 设备分类关键字（按机器类型组合优先级）
+BLUETOOTH_DEVICE_KEYWORDS = [
+    "airpods", "bluetooth", "wh-ch", "wh1000", "wf-", "freebuds", "buds",
+    "headset", "headphone", "sony", "bose", "beats", "jabra",
+]
+EXTERNAL_DEVICE_KEYWORDS = [
+    "dji mic",                # DJI Mic 系列无线麦克风
+    "wireless mic",           # DJI Wireless Mic 等无线麦克风
+    "external microphone",    # 外接麦克风/耳机
+    "usb microphone",
+]
+BUILTIN_DEVICE_KEYWORDS = [
+    "macbook air microphone", # MacBook Air 内置麦克风
+    "macbook pro microphone", # MacBook Pro 内置麦克风
+    "macbook microphone",
+    "built-in microphone",
+    "internal microphone",
+]
+# 兼容旧变量
+ALLOWED_DEVICE_KEYWORDS = BLUETOOTH_DEVICE_KEYWORDS + EXTERNAL_DEVICE_KEYWORDS + BUILTIN_DEVICE_KEYWORDS
+
+
+def _detect_machine_model() -> str:
+    """读取硬件型号（例如 MacBookAir10,1 / Macmini9,1）。失败时返回空串。"""
+    try:
+        return subprocess.check_output(["sysctl", "-n", "hw.model"], text=True, timeout=2).strip()
+    except Exception:
+        return ""
+
+
+def _machine_label(model: str) -> str:
+    m = (model or "").lower()
+    if "macbookair" in m:
+        return "MacBook Air"
+    if "macbookpro" in m:
+        return "MacBook Pro"
+    if "macbook" in m:
+        return "MacBook"
+    if "macmini" in m:
+        return "Mac mini"
+    if "imac" in m:
+        return "iMac"
+    if "macstudio" in m:
+        return "Mac Studio"
+    if "macpro" in m:
+        return "Mac Pro"
+    return "Mac"
+''',
+        desc="mic: machine detection + device keyword groups",
     ),
+    dict(
+        file="src/audio/recorder.py",
+        marker="机器检测:",
+        old='''        self._last_used_device = None  # 上次录音使用的设备（用于判断是否切换）
+        self._check_audio_devices()''',
+        new='''        self._last_used_device = None  # 上次录音使用的设备（用于判断是否切换）
+        self.machine_model = _detect_machine_model()
+        self.machine_label = _machine_label(self.machine_model)
+        self.is_laptop = "macbook" in self.machine_model.lower()
+        self.is_bluetooth_mic = False  # 当前选择的麦克风是否为蓝牙输入
+        logger.info(f"机器检测: {self.machine_label} ({self.machine_model or 'unknown'}), "
+                    f"类型={'笔记本' if self.is_laptop else '台式机'}")
+        self._check_audio_devices()''',
+        desc="mic: detect machine model at init",
+    ),
+    dict(
+        file="src/audio/recorder.py",
+        marker="self.is_bluetooth_mic = self._is_bluetooth_device(self.current_device)",
+        old='''            if best_device is not None:
+                self.current_device = best_device['name']
+                self.sample_rate = int(best_device['default_samplerate'])
+            else:
+                # 没有白名单设备，使用系统默认
+                default_input = sd.query_devices(kind='input')
+                self.current_device = default_input['name']
+                self.sample_rate = int(default_input['default_samplerate'])
+''',
+        new='''            if best_device is not None:
+                self.current_device = best_device['name']
+                self.sample_rate = int(best_device['default_samplerate'])
+            else:
+                # 没有白名单设备，使用系统默认
+                default_input = sd.query_devices(kind='input')
+                self.current_device = default_input['name']
+                self.sample_rate = int(default_input['default_samplerate'])
+            self.is_bluetooth_mic = self._is_bluetooth_device(self.current_device)
+''',
+        desc="mic: mark bluetooth current device on init",
+    ),
+    dict(
+        file="src/audio/recorder.py",
+        marker="_match_device",
+        old='''    def _get_best_input_device(self):
+        """根据优先级选择最佳输入设备（只从白名单中选择）
+
+        Returns:
+            tuple: (device_index, device_info) 或 (None, None) 如果没有可用设备
+        """
+        try:
+            # 刷新设备列表（检测新插入的设备）
+            sd._terminate()
+            sd._initialize()
+
+            devices = sd.query_devices()
+            input_devices = [(i, d) for i, d in enumerate(devices) if d['max_input_channels'] > 0]
+
+            # 按优先级从高到低匹配白名单设备
+            for keyword in ALLOWED_DEVICE_KEYWORDS:
+                for idx, device in input_devices:
+                    if keyword.lower() in device['name'].lower():
+                        logger.debug(f"找到匹配设备: {device['name']} (优先级关键字: {keyword})")
+                        return idx, device
+
+            # 没有找到白名单设备
+            logger.warning("没有找到白名单中的可用设备")
+            return None, None
+        except Exception as e:
+            logger.error(f"选择最佳设备时出错: {e}")
+            return None, None
+''',
+        new='''    @staticmethod
+    def _is_bluetooth_device(name: str) -> bool:
+        n = (name or "").lower()
+        return any(k in n for k in BLUETOOTH_DEVICE_KEYWORDS)
+
+    def is_bluetooth_input(self) -> bool:
+        """当前麦克风是否为蓝牙输入（用于决定提示音是否延迟 300ms）。"""
+        return bool(self.is_bluetooth_mic or self._is_bluetooth_device(self.current_device or ""))
+
+    @staticmethod
+    def _match_device(input_devices, keywords):
+        for keyword in keywords:
+            for idx, device in input_devices:
+                if keyword.lower() in device['name'].lower():
+                    return idx, device, keyword
+        return None, None, None
+
+    def _get_best_input_device(self):
+        """检测机器类型并按优先级选择输入设备。
+
+        笔记本（如 MacBook Air）：蓝牙耳机 > 外接麦克风 > 内置麦克风。
+        台式机：外接麦克风 > 蓝牙耳机 > 内置麦克风。
+        """
+        try:
+            sd._terminate()
+            sd._initialize()
+            devices = sd.query_devices()
+            input_devices = [(i, d) for i, d in enumerate(devices) if d['max_input_channels'] > 0]
+            if self.is_laptop:
+                groups = [
+                    ("蓝牙耳机", BLUETOOTH_DEVICE_KEYWORDS),
+                    ("外接麦克风", EXTERNAL_DEVICE_KEYWORDS),
+                    ("内置麦克风", BUILTIN_DEVICE_KEYWORDS),
+                ]
+            else:
+                groups = [
+                    ("外接麦克风", EXTERNAL_DEVICE_KEYWORDS),
+                    ("蓝牙耳机", BLUETOOTH_DEVICE_KEYWORDS),
+                    ("内置麦克风", BUILTIN_DEVICE_KEYWORDS),
+                ]
+            for label, keywords in groups:
+                idx, device, keyword = self._match_device(input_devices, keywords)
+                if device is not None:
+                    logger.info(f"麦克风优先级选择: {label} -> {device['name']} (匹配: {keyword})")
+                    logger.debug(f"找到匹配设备: {device['name']} (优先级: {label}, 关键字: {keyword})")
+                    return idx, device
+            logger.warning("没有找到白名单中的可用设备")
+            return None, None
+        except Exception as e:
+            logger.error(f"选择最佳设备时出错: {e}")
+            return None, None
+''',
+        desc="mic: machine-aware priority (bluetooth headset over built-in on laptop)",
+    ),
+    dict(
+        file="src/audio/recorder.py",
+        marker="self.is_bluetooth_mic = self._is_bluetooth_device(new_device_name)",
+        old='''                self.current_device = new_device_name
+                self.sample_rate = int(best_device['default_samplerate'])
+                self._last_used_device = new_device_name
+
+                logger.info("开始录音...")''',
+        new='''                self.current_device = new_device_name
+                self.sample_rate = int(best_device['default_samplerate'])
+                self._last_used_device = new_device_name
+                self.is_bluetooth_mic = self._is_bluetooth_device(new_device_name)
+
+                logger.info("开始录音...")''',
+        desc="mic: update bluetooth flag when starting recording",
+    ),
+    dict(
+        file="src/audio/recorder.py",
+        marker="开始流式录音...",
+        old='''            self.current_device = new_device_name
+            self.sample_rate = int(best_device['default_samplerate'])
+            self._last_used_device = new_device_name
+
+            logger.info("开始流式录音...")''',
+        new='''            self.current_device = new_device_name
+            self.sample_rate = int(best_device['default_samplerate'])
+            self._last_used_device = new_device_name
+            self.is_bluetooth_mic = self._is_bluetooth_device(new_device_name)
+
+            logger.info("开始流式录音...")''',
+        desc="mic: update bluetooth flag when starting streaming recording",
+    ),
+    dict(
+        file="src/transcription/local_whisper.py",
+        marker="qwen3 单引擎模式下不要求 Whisper",
+        old='''        # 检查whisper.cpp可执行文件是否存在
+        if not os.path.exists(self.whisper_cli_path):
+            raise FileNotFoundError(f"Whisper CLI 未找到: {self.whisper_cli_path}")
+        
+        # 检查模型文件是否存在
+        # 如果是绝对路径直接使用，否则相对于whisper.cpp根目录
+        if os.path.isabs(self.model_path):
+            full_model_path = self.model_path
+        else:
+            # whisper_cli_path: /path/to/whisper.cpp/build/bin/whisper-cli
+            # 需要向上3级目录到whisper.cpp根目录
+            whisper_root = os.path.dirname(os.path.dirname(os.path.dirname(self.whisper_cli_path)))
+            full_model_path = os.path.join(whisper_root, self.model_path)
+        
+        if not os.path.exists(full_model_path):
+            raise FileNotFoundError(f"Whisper 模型未找到: {full_model_path}")
+        
+        self.timeout_seconds = self.DEFAULT_TIMEOUT''',
+        new='''        # qwen3 单引擎模式下不要求 Whisper CLI / 模型存在；仅在真的回退到 whisper.cpp 时再检查
+        self.timeout_seconds = self.DEFAULT_TIMEOUT''',
+        desc="asr: lazy Whisper CLI/model check (qwen3-only installs don't need Whisper files)",
+    ),
+
 ]
 
 

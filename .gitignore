@@ -5,3 +5,6 @@ __pycache__/
 .env
 .env.*
 .venv/
+models/
+audio_archive/
+logs/

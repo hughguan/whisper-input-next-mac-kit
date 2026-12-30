@@ -19,7 +19,8 @@ APP_DIR="${WIN_APP_DIR:-$HOME/Whisper-Input-Next}"
 MODEL="${WIN_MODEL:-large-v3-turbo}"          # large-v3-turbo | medium | large-v3 | small | base ...
 LABEL="${WIN_LABEL:-com.whisper-input-next.kit}"
 ASR_ENGINE="${WIN_ASR_ENGINE:-qwen3}"          # qwen3 (Qwen3-ASR via MLX, Apple Silicon) | whisper
-QWEN_MODEL="${WIN_QWEN_MODEL:-mlx-community/Qwen3-ASR-1.7B-bf16}"
+QWEN_MODEL="${WIN_QWEN_MODEL:-mlx-community/Qwen3-ASR-1.7B-4bit}"
+QWEN_LOCAL_DIR="${WIN_QWEN_DIR:-$APP_DIR/models/qwen3-asr-1.7b-4bit}"
 ROLE="${WIN_ROLE:-client}"                     # client (dictation app) | hub (headless server, e.g. a Mac mini)
 KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "$ROLE" in
@@ -83,20 +84,33 @@ if [ "$ASR_ENGINE" = "qwen3" ] && [ "$(uname -m)" != "arm64" ]; then
 fi
 if [ "$ASR_ENGINE" = "qwen3" ]; then
   c "Installing Qwen3-ASR runtime (MLX) ..."
-  uv pip install --python "$VENV_PY" "qwen3-asr-mlx>=0.3.0" "soxr>=0.5.0"
-  c "Downloading Qwen3-ASR model ${QWEN_MODEL} (~4 GB, one time) ..."
-  if ! "$VENV_PY" - "$QWEN_MODEL" <<'PY'
+  uv pip install --python "$VENV_PY" "qwen3-asr-mlx>=0.3.0" "mlx-audio>=0.3.1" "soxr>=0.5.0" "soundfile>=0.13.1"
+  # Default local model directory for the int4 quantised weights. If the user passes
+  # an existing directory via WIN_QWEN_MODEL, use it directly; otherwise download the
+  # Hugging Face int4 repo into QWEN_LOCAL_DIR (docs/asr-backend-hybrid.md).
+  if [ -d "$QWEN_MODEL" ]; then
+    QWEN_MODEL_DIR="$QWEN_MODEL"
+  else
+    QWEN_MODEL_DIR="$QWEN_LOCAL_DIR"
+    mkdir -p "$QWEN_MODEL_DIR"
+    if [ ! -f "$QWEN_MODEL_DIR/config.json" ]; then
+      c "Downloading Qwen3-ASR int4 model ${QWEN_MODEL} (~1.5 GB, one time) -> $QWEN_MODEL_DIR ..."
+      if ! "$VENV_PY" - "$QWEN_MODEL" "$QWEN_MODEL_DIR" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
-repo = sys.argv[1]
+repo, target = sys.argv[1], sys.argv[2]
 try:
-    snapshot_download(repo_id=repo)
+    snapshot_download(repo_id=repo, local_dir=target)
 except Exception as exc:  # GFW-friendly fallback, same as the whisper model download
     print(f"HuggingFace failed ({exc}); trying hf-mirror.com ...")
-    snapshot_download(repo_id=repo, endpoint="https://hf-mirror.com")
+    snapshot_download(repo_id=repo, local_dir=target, endpoint="https://hf-mirror.com")
 PY
-  then
-    warn "Qwen3-ASR model download failed — the service will retry in the background and use whisper.cpp meanwhile."
+      then
+        warn "Qwen3-ASR model download failed — the service will retry in the background and use whisper.cpp meanwhile."
+      fi
+    else
+      c "Qwen3-ASR int4 model already present: $QWEN_MODEL_DIR"
+    fi
   fi
 fi
 
@@ -146,7 +160,7 @@ else
   sed -e "s#__WHISPER_CLI_PATH__#${WHISPER_CLI}#g" \
       -e "s#__WHISPER_MODEL_PATH__#${MODEL_FILE}#g" \
       -e "s#__LOCAL_ASR_ENGINE__#${ASR_ENGINE}#g" \
-      -e "s#__QWEN_ASR_MODEL__#${QWEN_MODEL}#g" \
+      -e "s#__QWEN_ASR_MODEL__#${QWEN_MODEL_DIR:-$QWEN_MODEL}#g" \
       -e "s#__APP_DIR__#${APP_DIR}#g" \
       -e "s#__INBOX_HOST__#${INBOX_HOST}#g" \
       "$KIT_DIR/templates/env.local.template" > "$APP_DIR/.env"

@@ -33,8 +33,9 @@ from src.utils.logger import logger
 _APP_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _STATUS_PATH = os.path.join(_APP_DIR, "logs", "asr_engine.json")
 _TARGET_SR = 16_000
-_DEFAULT_MODEL = "mlx-community/Qwen3-ASR-1.7B-bf16"
-_INSTALL_HINT = "uv pip install --python .venv/bin/python 'qwen3-asr-mlx>=0.3.0' 'soxr>=0.5.0'"
+_DEFAULT_MODEL = "mlx-community/Qwen3-ASR-1.7B-4bit"
+_DEFAULT_LOCAL_MODEL = os.path.join(_APP_DIR, "models", "qwen3-asr-1.7b-4bit")
+_INSTALL_HINT = "uv pip install --python .venv/bin/python 'qwen3-asr-mlx>=0.3.0' 'mlx-audio>=0.3.1' 'soxr>=0.5.0'"
 
 
 def _write_status(**fields) -> None:
@@ -79,7 +80,11 @@ class LocalASRProcessor:
         self.whisper = whisper_processor
         self.engine = engine
         self.vocab = vocab
-        self.qwen_model_id = os.getenv("QWEN_ASR_MODEL", _DEFAULT_MODEL).strip() or _DEFAULT_MODEL
+        self.qwen_model_id = (
+            os.getenv("QWEN3_MODEL_DIR", "").strip()
+            or os.getenv("QWEN_ASR_MODEL", "").strip()
+            or (_DEFAULT_LOCAL_MODEL if os.path.isdir(_DEFAULT_LOCAL_MODEL) else _DEFAULT_MODEL)
+        )
         self.qwen_timeout = float(os.getenv("QWEN_ASR_TIMEOUT", "60"))
         self.fullwidth_punct = getattr(whisper_processor, "fullwidth_punct", True)
         # main.py 用 model_path 记录缓存里的模型名：每次转录后指向实际使用的引擎
@@ -130,17 +135,36 @@ class LocalASRProcessor:
         t0 = time.time()
         try:
             import soxr  # noqa: F401
-            from qwen3_asr_mlx import Qwen3ASR
 
             import numpy as np
 
-            model = Qwen3ASR.from_pretrained(self._resolve_model_path())
-            with np.errstate(all="ignore"):
-                model.warm_up()
+            model_path = self._resolve_model_path()
+            self._backend = "qwen3_asr_mlx"
+            is_quantized = False
+            if os.path.isdir(model_path):
+                try:
+                    with open(os.path.join(model_path, "config.json"), encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    is_quantized = bool(cfg.get("quantization") or cfg.get("quantization_config"))
+                except Exception:
+                    pass
+            if is_quantized:
+                # MLX int4/8bit safetensors (mlx-community/Qwen3-ASR-1.7B-4bit) are
+                # loaded by mlx-audio; qwen3-asr-mlx only understands bf16 weights.
+                from mlx_audio.stt.utils import load_model as _mlx_audio_load
+
+                model = _mlx_audio_load(model_path)
+                self._backend = "mlx_audio"
+            else:
+                from qwen3_asr_mlx import Qwen3ASR
+
+                model = Qwen3ASR.from_pretrained(model_path)
+                with np.errstate(all="ignore"):
+                    model.warm_up()
             self._model, self._healthy, self._state = model, True, "ready"
             secs = time.time() - t0
-            logger.info(f"[Qwen3-ASR] 已就绪：{self.qwen_model_id}（加载+预热 {secs:.1f}s），之后转录都走 Qwen3-ASR")
-            _write_status(engine="qwen3", state="ready", model=self.qwen_model_id, load_seconds=round(secs, 1))
+            logger.info(f"[Qwen3-ASR] 已就绪：{self.qwen_model_id}（{self._backend}，加载+预热 {secs:.1f}s），之后转录都走 Qwen3-ASR")
+            _write_status(engine="qwen3", state="ready", model=self.qwen_model_id, backend=self._backend, load_seconds=round(secs, 1))
         except ImportError as exc:
             self._fail(f"缺少依赖（{exc}），安装：{_INSTALL_HINT}")
         except Exception as exc:  # noqa: BLE001
@@ -162,11 +186,33 @@ class LocalASRProcessor:
         audio = audio.mean(axis=1)
         if sr != _TARGET_SR:  # 高质量重采样（库自带的是无抗混叠的线性插值）
             audio = soxr.resample(audio, sr, _TARGET_SR)
-        context = self.vocab.context() if self.vocab is not None else None
+        context_parts = []
+        if self.vocab is not None:
+            vocab_context = self.vocab.context()
+            if vocab_context:
+                context_parts.append(vocab_context)
+        hotwords = os.getenv("QWEN3_HOTWORDS", "").strip()
+        if hotwords:
+            context_parts.append(hotwords)
+        context = " ".join(context_parts) or None
+        audio_arr = np.ascontiguousarray(audio, dtype=np.float32)
         # macOS Accelerate 的 matmul 会误报浮点警告（divide/overflow/invalid），结果是对的，静音之
         with np.errstate(all="ignore"):
-            result = self._model.transcribe(np.ascontiguousarray(audio, dtype=np.float32), context=context)
-        return result.text.strip()
+            if getattr(self, "_backend", "qwen3_asr_mlx") == "mlx_audio":
+                kwargs = {}
+                lang = os.getenv("QWEN3_LANG", "").strip()
+                if lang and lang.lower() != "auto":
+                    kwargs["language"] = lang
+                if context:
+                    kwargs["system_prompt"] = context
+                try:
+                    kwargs["max_tokens"] = int(os.getenv("QWEN3_MAX_NEW_TOKENS", "512"))
+                except ValueError:
+                    pass
+                result = self._model.generate(audio_arr, **kwargs)
+            else:
+                result = self._model.transcribe(audio_arr, context=context)
+        return (getattr(result, "text", "") or "").strip()
 
     # ---------------- 对外接口（与 LocalWhisperProcessor 相同） ----------------
 
@@ -250,10 +296,16 @@ class LocalASRProcessor:
 
 
 def make_local_processor(whisper_processor):
-    """按 LOCAL_ASR_ENGINE（qwen3 | whisper，默认 qwen3）包装本地 whisper 处理器。"""
-    engine = os.getenv("LOCAL_ASR_ENGINE", "qwen3").strip().lower()
+    """按 LOCAL_ASR_BACKEND / LOCAL_ASR_ENGINE（qwen3 | whisper，默认 qwen3）包装本地 whisper 处理器。
+
+    LOCAL_ASR_BACKEND=qwen3 表示只启用 Qwen3-ASR（MLX int4），Whisper 仅作加载失败时的兜底。
+    """
+    engine = (os.getenv("LOCAL_ASR_BACKEND") or os.getenv("LOCAL_ASR_ENGINE") or "qwen3").strip().lower()
+    if engine == "hybrid":
+        # 未启用 hybrid：按 qwen3 单模型运行；需要长音频路由时再切换。
+        engine = "qwen3"
     if engine not in ("qwen3", "whisper"):
-        logger.warning(f"未知的 LOCAL_ASR_ENGINE={engine!r}，改用 qwen3")
+        logger.warning(f"未知的 LOCAL_ASR_BACKEND={engine!r}，改用 qwen3")
         engine = "qwen3"
     try:
         vocab = _vocab_from_env(_APP_DIR)
