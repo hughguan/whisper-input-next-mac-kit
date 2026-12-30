@@ -10,9 +10,17 @@ LABEL="${WIN_LABEL:-com.whisper-input-next.kit}"
 APP_DIR="${WIN_APP_DIR:-$HOME/Whisper-Input-Next}"
 UID_NUM="$(id -u)"
 
+# Resolve boot-volume home (LaunchAgent plist is stored there, not on external volumes)
+# Prefer /Users/$(whoami) if it's on a different device than $HOME.
+if [ -d "/Users/$(whoami)" ] && [ "$(df -P /Users/"$(whoami)" 2>/dev/null | tail -1 | awk '{print $1}')" != "$(df -P "$HOME" 2>/dev/null | tail -1 | awk '{print $1}')" ]; then
+  BOOT_HOME="/Users/$(whoami)"
+else
+  BOOT_HOME="$HOME"
+fi
+
 echo "Stopping & removing LaunchAgent ($LABEL) ..."
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/${LABEL}.plist"
+rm -f "$BOOT_HOME/Library/LaunchAgents/${LABEL}.plist"
 echo "Done — the service will no longer run."
 echo
 

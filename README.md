@@ -32,9 +32,11 @@ app, including chat boxes, editors, and IDEs.
   the deploy this week?"* — MCP `transcripts_search` / `transcripts_recent` answer from it. A small
   token-protected **inbox** (`127.0.0.1:8765`) lets an iPhone app or a voice recorder add to the same log.
 - 🎙️ **Tap Right-⌘ to start/stop** — single-tap toggle, no awkward chord, no app conflicts.
-- 🔊 **Audio cues** — *Submarine* on start/stop, *Glass* when the text is pasted. Operate by
-  ear; you never need to look at a terminal. Each sound is overridable via env
-  (`SOUND_START` / `SOUND_STOP` / `SOUND_DONE` / `SOUND_ERROR` / `SOUND_WARNING`).
+- 🔊 **Audio cues** — *Tink* when recording starts (after a 300 ms delay so the Bluetooth
+  headset's HFP switch doesn't chop it), silence on stop, *Hero* when the text is pasted,
+  *Basso* on error, *Purr* on warning. Operate by ear; you never need to look at a terminal.
+  Each sound is overridable via env (`SOUND_START` / `SOUND_STOP` / `SOUND_DONE` /
+  `SOUND_ERROR` / `SOUND_WARNING` / `SOUND_START_DELAY_MS`).
 - 🧠 **Ctrl+F also routes to local** whisper.cpp (upstream wires local to Ctrl+I only).
 - 🚀 **launchd auto-start service** — starts at login, restarts on crash, **no terminal
   window**, runs until you shut down.
@@ -54,6 +56,29 @@ app, including chat boxes, editors, and IDEs.
   to force-restart it (launchd brings it back in ~1s). A background **watchdog** also snapshots all
   thread stacks to `logs/freeze_diagnostics.log` when something stays stuck too long (diagnostics
   only — never auto-restarts), and `whisper-cli` gets a hard subprocess timeout.
+- 🚀 **Fast local ASR backend (Qwen3-ASR-1.7B, MLX int4)** — Chinese + mixed Chinese/English
+  accuracy far better than Whisper (性能评估 / 术语纠正表 / GitHub CLI / fork / remote / push
+  all correct), memory footprint **~1.9 GB**, 0.4–0.9 s for short dictation. Whisper
+  large-v3-turbo + CoreML ANE stays installed as an alternative. See
+  [`docs/asr-backend-hybrid.md`](docs/asr-backend-hybrid.md).
+- 🛡️ **Anti-hallucination guards** — RMS energy gate, *voiced-frame ratio* gate (a stray
+  key-click no longer becomes text), hot-word echo detection (Qwen3 `hotwords` echo when the
+  clip is silent), punctuation-only results discarded. See
+  [`docs/hallucination-filter.md`](docs/hallucination-filter.md).
+- 📝 **Term correction table + ASR hotwords** — `WHISPER_FIXES` (13 rules, e.g.
+  `信仰评估→性能评估`, `千万三→千问三`) and `QWEN3_HOTWORDS` (context bias, turns `Lootus` into
+  `Bluetooth`).
+- ⌨️ **AI-agent aware command normalisation** — spoken commands are normalised:
+  `"slash quit"` → `/quit`, `"pi continue"` / `"pi 1.7B dash c"` → `pi -c` (also handles whisper's
+  usual mis-hearings: `π`, `py`, `PIE`, `Pi-C。`).
+- 🔁 **Never-dying hotkeys** — the keyboard listener wraps every callback in try/except
+  (a failed recording used to kill the listener thread and silently disable Ctrl+F), model
+  loading is retryable at runtime, and every failure surfaces an actionable hint.
+- 🎧 **Bluetooth microphone self-heal** — if a BT headset is connected but its HFP mic is not
+  active, pressing Ctrl+F automatically runs `fix-bt-mic` (disconnect → reconnect → verify).
+  `fix-bt-mic` is also available as a shell command (symlinked into `/opt/homebrew/bin`).
+- ⏱️ **Measured latency** — recording-to-text: 0.4–0.9 s (Qwen3 4bit) / ~2 s (Whisper CoreML),
+  from a ~3.0 s baseline (subprocess + model reload).
 - 🤖 **Manage it from Claude Desktop** — a thin [MCP server](mcp/) to check status, read logs, tweak config, and switch models by just *asking* — no UI to build.
 - 🩹 **Bug fix** for upstream's `start.sh` dependency check.
 - ⚙️ **Turn-key setup** — uv venv, dependencies, `whisper-cpp`, model download, `.env`, and
@@ -203,6 +228,39 @@ One command sets it up (quit Claude Desktop first — it rewrites its own config
 It installs the `mcp` SDK into the app venv and merges a `whisper-input` entry into Claude
 Desktop's config (existing servers untouched). Details + manual steps in
 [`mcp/README.md`](mcp/README.md).
+
+## 🧩 Local ASR backends (2026-12)
+
+Three backends, switched by one line in `.env` (restart required):
+
+| `LOCAL_ASR_BACKEND` | Model | Memory | Short dictation | Long (>60 s) |
+|---|---|---:|---:|---:|
+| **`qwen3`** ← default | Qwen3-ASR-1.7B **MLX int4** | **1.9 GB** | **0.4–0.9 s** | ~6 s @ 90 s |
+| `whisper` | large-v3-turbo + CoreML ANE | 1.7 GB | 1.5–1.7 s | ~2 s (30 s windows) |
+| `hybrid` | Qwen3 ≤ 60 s, else Whisper | 3.7 GB | 0.4–0.9 s | ~2 s |
+
+Measured on the same 30 recordings (Apple M4):
+
+- **Accuracy** — Qwen3 1.7B beats Whisper on Chinese homophones
+  (`性能评估` not `信仰评估`, `术语纠正表` not `数语纠正表`, `重复测试` not `创复测试`) while
+  keeping English technical terms (`GitHub CLI`, `fork`, `remote`, `push`, `Bluetooth`, `K1`,
+  `Right Command`); Whisper lists these wrong.
+- **Quantisation** — MLX **4bit** vs bf16: same accuracy within noise (6.9 % char diff, mostly
+  punctuation), 6.0 GB → **1.7 GB** and 1.47 s → **0.80 s**; 8bit was 2.55 GB / 1.04 s.
+- **SenseVoice-Small** was tested and dropped (English terms badly wrong), same for
+  Qwen3-ASR-0.6B (English degraded). Models were deleted.
+
+Full data, the routing threshold derivation, and the preset `env` block:
+[`docs/asr-backend-hybrid.md`](docs/asr-backend-hybrid.md).
+
+Other December work, all in `docs/`:
+
+| Doc | What |
+|---|---|
+| [`docs/asr-backend-hybrid.md`](docs/asr-backend-hybrid.md) | backend choice, quantisation, hotwords, preset config |
+| [`docs/hallucination-filter.md`](docs/hallucination-filter.md) | RMS gate, voiced-ratio gate, hot-word echo, punctuation-only drop |
+| [`docs/autostart-setup.md`](docs/autostart-setup.md) | launchd on an external-volume `$HOME`, login-item bootstrap, never-dying hotkeys, BT mic self-heal |
+| [`docs/optimization-summary.md`](docs/optimization-summary.md) | the latency work: subprocess → pywhispercpp → CoreML ANE → PCM fast path |
 
 ## 🔍 How it works
 

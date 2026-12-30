@@ -16,7 +16,7 @@
 - 📖 **本地词库**——`vocabulary.txt` 一行一个你的专有名词（作为 Qwen3-ASR 热词），或写 `错 => 对` 的纠错规则；保存即生效，也可以直接让 Claude 用 MCP（`vocab_add` / `vocab_remove`）帮你改。
 - 🗂️ **说过的话，Claude 都能查**——每条听写都存进持久转写日志（`audio_archive/hub/transcripts.jsonl`，不会被自动清理）。直接问 Claude 桌面「我这周关于部署说过什么？」，MCP（`transcripts_search` / `transcripts_recent`）就能从里面找。另有一个带 token 的**收件口**（`127.0.0.1:8765`），iPhone App 或录音笔可以把内容汇到同一份日志。
 - 🎙️ **轻点右 ⌘ 开始/停止**——单键切换，不用别扭的组合键，不和 App 冲突。
-- 🔊 **声音提示**——开始/停止是 *Submarine*（声纳），文字粘好是 *Glass*（叮咚）。凭耳朵操作，全程不用盯屏幕。每个提示音都可用环境变量改（`SOUND_START`/`SOUND_STOP`/`SOUND_DONE`/`SOUND_ERROR`/`SOUND_WARNING`）。
+- 🔊 **声音提示**——开始录音 *Tink*（延 300ms，避开蓝牙耳机 HFP 切换）、停止**静音**、粘好文字 *Hero*、出错 *Basso*、警告 *Purr*。凭耳朵操作，全程不用盯屏幕。每个音都可用环境变量改（`SOUND_START`/`SOUND_STOP`/`SOUND_DONE`/`SOUND_ERROR`/`SOUND_WARNING`/`SOUND_START_DELAY_MS`）。
 - 🧠 **Ctrl+F 也走本地** whisper.cpp（上游只把本地绑在 Ctrl+I）。
 - 🚀 **launchd 开机自启服务**——登录即启动、崩溃自拉起、**无终端窗口**、常驻到关机。
 - ✍️ **中文标点更好**（本地模式）—— prompt 引导出标点 + 半角转全角「，。！？：；」，均可配置。
@@ -93,7 +93,7 @@ WIN_MODEL=large-v3 ./install.sh   # 例如用完整 large-v3 模型安装
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `SOUND_START` / `SOUND_STOP` / `SOUND_DONE` / `SOUND_ERROR` / `SOUND_WARNING` | Submarine / Submarine / Glass / Basso / Funk | `/System/Library/Sounds` 里的任意音名 |
+| `SOUND_START` / `SOUND_STOP` / `SOUND_DONE` / `SOUND_ERROR` / `SOUND_WARNING` | Tink / (静音) / Hero / Basso / Purr | `/System/Library/Sounds` 里的任意音名 |
 | `WHISPER_PROMPT` | `以下是一段普通话…` | 引导标点的 prompt；置空则不加标点 |
 | `WHISPER_FULLWIDTH_PUNCT` | `true` | 半角转全角中文标点 |
 | `AUDIO_ARCHIVE_RETENTION_HOURS` | `24` | 删除超过此时长的录音；`<0` 关闭 |
@@ -157,6 +157,26 @@ tail -f ~/Whisper-Input-Next/logs/launchd.err.log                # 看日志
 ```
 
 它会把 `mcp` SDK 装进 app 的 venv，并往 Claude 桌面配置里**合并**一条 `whisper-input`（不动你已有的 server）。细节和手动步骤见 [`mcp/README.md`](mcp/README.md)。
+
+## 🧩 本地 ASR 后端（2026-12）
+
+用 `.env` 一行切换（需重启）：
+
+| `LOCAL_ASR_BACKEND` | 模型 | 内存 | 短句 | 长句 (>60s) |
+|---|---|---:|---:|---:|
+| **`qwen3`**（当前）| Qwen3-ASR-1.7B **MLX int4** | **1.9 GB** | **0.4–0.9s** | ~6s @ 90s |
+| `whisper` | large-v3-turbo + CoreML ANE | 1.7 GB | 1.5–1.7s | ~2s |
+| `hybrid` | Qwen3 ≤60s，否则 Whisper | 3.7 GB | 0.4–0.9s | ~2s |
+
+- **准确率**：Qwen3-1.7B 中文同音词明显优于 Whisper（性能评估/术语纠正表/重复测试），
+  同时英文术语（GitHub CLI / fork / remote / push / Bluetooth）都对
+- **量化**：4bit vs bf16 精度差异仅在标点/语气词级（6.9%），内存 6.0→1.7GB、1.47→0.80s
+- 已测试并弃用：SenseVoice-Small（英文术语崩）、Qwen3-0.6B（英文退化）
+
+详细数据与配置见 [`docs/asr-backend-hybrid.md`](docs/asr-backend-hybrid.md)；
+其余 12 月改动：[`docs/hallucination-filter.md`](docs/hallucination-filter.md)（幻觉防护）、
+[`docs/autostart-setup.md`](docs/autostart-setup.md)（开机自启 + 异常恢复）、
+[`docs/optimization-summary.md`](docs/optimization-summary.md)（延迟优化全记录）。
 
 ## 🔍 原理
 

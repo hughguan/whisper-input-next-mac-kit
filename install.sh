@@ -16,7 +16,7 @@ set -euo pipefail
 UPSTREAM_REPO="${WIN_UPSTREAM:-https://github.com/Mor-Li/Whisper-Input-Next.git}"
 PIN_COMMIT="${WIN_COMMIT:-5edec44bd66ca0a75c75c485d5af2fd201ce8c17}"
 APP_DIR="${WIN_APP_DIR:-$HOME/Whisper-Input-Next}"
-MODEL="${WIN_MODEL:-large-v3-turbo}"          # large-v3-turbo | large-v3 | medium | small | base ...
+MODEL="${WIN_MODEL:-large-v3-turbo}"          # large-v3-turbo | medium | large-v3 | small | base ...
 LABEL="${WIN_LABEL:-com.whisper-input-next.kit}"
 ASR_ENGINE="${WIN_ASR_ENGINE:-qwen3}"          # qwen3 (Qwen3-ASR via MLX, Apple Silicon) | whisper
 QWEN_MODEL="${WIN_QWEN_MODEL:-mlx-community/Qwen3-ASR-1.7B-bf16}"
@@ -68,10 +68,13 @@ git -C "$APP_DIR" checkout -q "$PIN_COMMIT" 2>/dev/null \
 
 # ---------- venv + deps ----------
 c "Creating uv venv (Python 3.12) and installing dependencies ..."
-uv venv --python 3.12 "$APP_DIR/.venv"
+uv venv --clear --python 3.12 "$APP_DIR/.venv"
 ( cd "$APP_DIR" && uv pip install --python "$APP_DIR/.venv/bin/python" -r requirements.txt )
 VENV_PY="$APP_DIR/.venv/bin/python"
 REAL_PY="$("$VENV_PY" -c 'import os,sys;print(os.path.realpath(sys.executable))')"
+# Use the resolved (real) binary path in the plist — macOS permission tracking
+# requires a real file path, not a symlink.
+PLIST_PY="$REAL_PY"
 
 # ---------- Qwen3-ASR engine (Apple Silicon only; whisper.cpp stays as the fallback) ----------
 if [ "$ASR_ENGINE" = "qwen3" ] && [ "$(uname -m)" != "arm64" ]; then
@@ -150,13 +153,27 @@ else
 fi
 
 # ---------- LaunchAgent ----------
-mkdir -p "$HOME/Library/LaunchAgents" "$APP_DIR/logs"
-PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
+# LaunchAgent plist must live on the boot volume — launchctl bootstrap
+# does not support external/network volumes (error 125).
+# $HOME may be on an external volume; resolve the boot-volume home.
+# Prefer /Users/$(whoami) if it's on a different device than $HOME.
+if [ -d "/Users/$(whoami)" ] && [ "$(df -P /Users/"$(whoami)" 2>/dev/null | tail -1 | awk '{print $1}')" != "$(df -P "$HOME" 2>/dev/null | tail -1 | awk '{print $1}')" ]; then
+  BOOT_HOME="/Users/$(whoami)"
+else
+  BOOT_HOME="$HOME"
+fi
+
+mkdir -p "$BOOT_HOME/Library/LaunchAgents" "$APP_DIR/logs"
+PLIST="$BOOT_HOME/Library/LaunchAgents/${LABEL}.plist"
 c "Writing LaunchAgent -> $PLIST ..."
+# Compute venv site-packages for PYTHONPATH (real binary doesn't know venv paths)
+VENV_SITE="$APP_DIR/.venv/lib/python3.12/site-packages"
+
 sed -e "s#__LABEL__#${LABEL}#g" \
-    -e "s#__VENV_PY__#${VENV_PY}#g" \
+    -e "s#__VENV_PY__#${PLIST_PY}#g" \
     -e "s#__ENTRY__#${ENTRY}#g" \
     -e "s#__APP_DIR__#${APP_DIR}#g" \
+    -e "s#__PYTHONPATH__#${VENV_SITE}#g" \
     "$KIT_DIR/templates/launchagent.plist.template" > "$PLIST"
 
 UID_NUM="$(id -u)"
