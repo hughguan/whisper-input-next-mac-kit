@@ -426,6 +426,15 @@ EDITS = [
         marker="def _update_indicator",
         old="        self._play_state_sound(prev_state, new_state)\n"
             "\n"
+            "    def _start_sound_delay_ms(self) -> int:\n"
+            '        """蓝牙麦克风延迟提示音（等 HFP 切换）；内置麦克风不延迟。"""\n'
+            "        try:\n"
+            "            if self.audio_recorder.is_bluetooth_input():\n"
+            "                return max(0, _SOUND_START_DELAY_MS)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        return 0\n"
+            "\n"
             "    def _play_state_sound(self, prev_state: InputState, new_state: InputState):",
         new="        self._play_state_sound(prev_state, new_state)\n"
             "        self._update_indicator(prev_state, new_state)\n"
@@ -454,6 +463,15 @@ EDITS = [
             "            self.listening_indicator.complete()\n"
             "        else:\n"
             "            self.listening_indicator.hide()\n"
+            "\n"
+            "    def _start_sound_delay_ms(self) -> int:\n"
+            '        """蓝牙麦克风延迟提示音（等 HFP 切换）；内置麦克风不延迟。"""\n'
+            "        try:\n"
+            "            if self.audio_recorder.is_bluetooth_input():\n"
+            "                return max(0, _SOUND_START_DELAY_MS)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        return 0\n"
             "\n"
             "    def _play_state_sound(self, prev_state: InputState, new_state: InputState):",
         desc="indicator: _on_state_change hook + _update_indicator()",
@@ -971,6 +989,36 @@ def _machine_label(model: str) -> str:
         new='''        # qwen3 单引擎模式下不要求 Whisper CLI / 模型存在；仅在真的回退到 whisper.cpp 时再检查
         self.timeout_seconds = self.DEFAULT_TIMEOUT''',
         desc="asr: lazy Whisper CLI/model check (qwen3-only installs don't need Whisper files)",
+    ),
+    # ---- Flat 状态栏图标（无外部 PNG 时用 NSBezierPath 绘制）----
+    dict(
+        file="src/ui/status_bar.py",
+        marker="NSMakePoint",
+        old="from AppKit import NSImageOnly, NSImageScaleProportionallyDown\n",
+        new="from AppKit import NSBezierPath, NSColor, NSImageOnly, NSImageScaleProportionallyDown, NSMakePoint, NSMakeRect\n",
+        desc="status_bar: imports for flat vector icon drawing",
+    ),
+    dict(
+        file="src/ui/status_bar.py",
+        marker="_build_flat_icons",
+        old="        for visual in _STATE_VISUALS.values():\n            _try_load(visual.env_key)\n",
+        new='        # 没有找到自定义 PNG 时，使用内置 Flat 风格矢量图标\n        self._build_flat_icons()\n\n    def _build_flat_icons(self) -> None:\n        """生成现代 Flat 风格的平直状态栏图标（idle / recording / processing）。"""\n        if "IDLE" not in self._custom_icons:\n            self._custom_icons["IDLE"] = self._draw_flat_icon("idle")\n        if "RECORDING" not in self._custom_icons:\n            self._custom_icons["RECORDING"] = self._draw_flat_icon("recording")\n        if "PROCESSING" not in self._custom_icons:\n            self._custom_icons["PROCESSING"] = self._draw_flat_icon("processing")\n\n    @staticmethod\n    def _draw_flat_icon(kind: str) -> NSImage:\n        """用 NSBezierPath 直接绘制 18x18 的 Flat 图标，避免外部图片/emoji 依赖。"""\n        image = NSImage.alloc().initWithSize_((18.0, 18.0))\n\n        if kind == "processing":\n            # Flat 波形/处理中：四根圆角竖条，蓝色强调\n            image.lockFocus()\n            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.039, 0.518, 1.0, 1.0).set()\n            bars = [\n                (2.8, 6.5, 2.6, 5.0),\n                (7.0, 4.0, 2.6, 10.0),\n                (11.2, 5.5, 2.6, 7.0),\n                (15.4, 7.2, 2.6, 3.6),\n            ]\n            for x, y, w, h in bars:\n                path = NSBezierPath.bezierPath()\n                path.appendBezierPathWithRoundedRect_xRadius_yRadius_(NSMakeRect(x, y, w, h), 1.3, 1.3)\n                path.fill()\n            image.unlockFocus()\n            image.setTemplate_(False)\n            return image\n\n        if kind == "recording":\n            # 录音：Flat 红色麦克风\n            color = NSColor.colorWithCalibratedRed_green_blue_alpha_(1.0, 0.271, 0.227, 1.0)\n            return StatusBarController._draw_flat_mic(image, color, template=False)\n\n        # 空闲：单色模板图标，自动适配浅色/深色菜单栏\n        color = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.0, 0.0, 0.0, 1.0)\n        return StatusBarController._draw_flat_mic(image, color, template=True)\n\n    @staticmethod\n    def _draw_flat_mic(image: NSImage, color: NSColor, *, template: bool) -> NSImage:\n        image.lockFocus()\n        color.set()\n\n        # 麦克风主体：圆角胶囊\n        body = NSBezierPath.bezierPath()\n        body.appendBezierPathWithRoundedRect_xRadius_yRadius_(NSMakeRect(6.4, 7.4, 5.2, 8.2), 2.6, 2.6)\n        body.fill()\n\n        # 麦克风托架：底部圆弧\n        cradle = NSBezierPath.bezierPath()\n        cradle.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_(\n            NSMakePoint(9.0, 9.1), 5.0, 202.0, 338.0\n        )\n        cradle.setLineWidth_(1.7)\n        cradle.setLineCapStyle_(1)\n        cradle.stroke()\n\n        # 竖杆\n        stem = NSBezierPath.bezierPath()\n        stem.moveToPoint_(NSMakePoint(9.0, 4.1))\n        stem.lineToPoint_(NSMakePoint(9.0, 2.7))\n        stem.setLineWidth_(1.7)\n        stem.setLineCapStyle_(1)\n        stem.stroke()\n\n        # 底座横线\n        base = NSBezierPath.bezierPath()\n        base.moveToPoint_(NSMakePoint(6.4, 2.7))\n        base.lineToPoint_(NSMakePoint(11.6, 2.7))\n        base.setLineWidth_(1.7)\n        base.setLineCapStyle_(1)\n        base.stroke()\n\n        image.unlockFocus()\n        image.setTemplate_(template)\n        return image\n',
+        desc="status_bar: modern flat idle/recording/processing status icons",
+    ),
+    # ---- 取消“开始录音 / 设备已切换”系统通知（保留错误和断开提醒）----
+    dict(
+        file="src/audio/recorder.py",
+        marker="不再弹出“开始录音",
+        old='                # 只有在设备切换或第一次录音时才发送通知\n                if device_switched or first_recording:\n                    if device_switched:\n                        self._send_notification(\n                            title="音频设备已切换",\n                            message=f"使用: {self.current_device}",\n                            subtitle=""\n                        )\n                    else:\n                        self._send_notification(\n                            title="开始录音",\n                            message=f"使用: {self.current_device}",\n                            subtitle=""\n                        )\n\n',
+        new='                # 不再弹出“开始录音 / 设备已切换”通知（仅保留错误/断开提醒）\n\n',
+        desc="recorder: suppress start-recording / device-switched notifications",
+    ),
+    dict(
+        file="src/audio/recorder.py",
+        marker="不再弹出“开始流式录音",
+        old='            # 只有在设备切换或第一次录音时才发送通知\n            if device_switched or first_recording:\n                if device_switched:\n                    self._send_notification(\n                        title="音频设备已切换",\n                        message=f"使用: {self.current_device}",\n                        subtitle=""\n                    )\n                else:\n                    self._send_notification(\n                        title="开始流式录音",\n                        message=f"使用: {self.current_device}",\n                        subtitle=""\n                    )\n\n',
+        new='            # 不再弹出“开始流式录音 / 设备已切换”通知（仅保留错误/断开提醒）\n\n',
+        desc="recorder: suppress streaming start notifications",
     ),
 
 ]
