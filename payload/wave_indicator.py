@@ -19,6 +19,7 @@ set_level() 可从音频线程调用（只写一个 float）。任何异常都�
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 from typing import Optional
@@ -71,7 +72,18 @@ _PILL_NARROW = 132.0          # 转录中
 _PILL_DONE = 40.0             # 完成（圆）
 _WAVE_PAD = 18.0              # 波形离胶囊两端的留白
 _STEP = 4.0                   # 波形采样步长（px）
-_FPS = 30.0
+_REF_FPS = 30.0               # 平滑系数（0.45/0.12/0.22）是按 30fps 调出来的
+_FPS = float(os.getenv("WAVE_FPS", "60") or 60)   # 可调；60 更顺，30 更省
+
+
+def _alpha(base: float) -> float:
+    """把按 30fps 调好的指数平滑系数换算成目标帧率下等效系数（时间常数不变）。"""
+    try:
+        if _FPS and _FPS > 0 and abs(_FPS - _REF_FPS) > 1e-6:
+            return 1.0 - (1.0 - base) ** (_FPS / _REF_FPS)
+    except Exception:
+        pass
+    return base
 _BOTTOM_MARGIN = 64.0
 
 # ---- 毛玻璃背景：真实模糊身后内容 + 边缘羽化淡出，没有硬边框 ----
@@ -280,9 +292,9 @@ class WaveIndicator:
             processing = self._state == "processing"
             target = 0.0 if processing else self._target
             # 起音快、落音慢：跟手但不抖
-            self._level += (target - self._level) * (0.45 if target > self._level else 0.12)
+            self._level += (target - self._level) * (_alpha(0.45) if target > self._level else _alpha(0.12))
             goal_w = _PILL_NARROW if processing else _PILL_WIDE
-            self._pill_w += (goal_w - self._pill_w) * 0.22
+            self._pill_w += (goal_w - self._pill_w) * _alpha(0.22)
             half_w = self._pill_w / 2.0 - _WAVE_PAD
             t = time.monotonic() - self._t0
 
