@@ -22,6 +22,7 @@ import io
 import json
 import os
 import queue
+import re
 import threading
 import time
 from concurrent.futures import Future
@@ -196,6 +197,16 @@ class LocalASRProcessor:
             context_parts.append(hotwords)
         context = " ".join(context_parts) or None
         audio_arr = np.ascontiguousarray(audio, dtype=np.float32)
+        # 静音/过短按键音保护：能量过低直接跳过识别，避免模型凭空生成语气词
+        try:
+            rms_threshold = float(os.getenv("WHISPER_RMS_THRESHOLD", "0.001"))
+        except ValueError:
+            rms_threshold = 0.001
+        if audio_arr.size == 0 or float(np.sqrt(np.mean(audio_arr * audio_arr))) < rms_threshold:
+            logger.info(f"[Qwen3-ASR] 音频能量过低（< {rms_threshold:g}），跳过转录")
+            return ""
+        if not _has_speech_like_audio(audio_arr):
+            return ""
         # macOS Accelerate 的 matmul 会误报浮点警告（divide/overflow/invalid），结果是对的，静音之
         with np.errstate(all="ignore"):
             if getattr(self, "_backend", "qwen3_asr_mlx") == "mlx_audio":
@@ -292,7 +303,55 @@ class LocalASRProcessor:
             text = self.vocab.correct(text)
         if self.fullwidth_punct and hasattr(self.whisper, "_to_fullwidth_punct"):
             text = self.whisper._to_fullwidth_punct(text)
-        return text
+        return _drop_if_no_meaningful_text(text)
+
+
+_FILLER_CHARS = "嗯啊呃额唔哦噢呀吧呢嘛唉哎喔哈哼"
+_SR = 16_000
+
+
+def _has_speech_like_audio(audio_arr) -> bool:
+    """剔除开头提示音后，检查是否还有足够的有效语音帧。
+
+    短按误触时录音里只有开头的系统提示音（Submarine）和之后的底噪；
+    Qwen3 会把这类片段幻觉成“你。”/“嗯。”。这里按 30ms 帧 RMS 计算
+    语音活跃比例，低于阈值就当作无有效语音。
+    """
+    import numpy as np
+
+    dur = len(audio_arr) / float(_SR)
+    skip = float(os.getenv("QWEN3_SPEECH_GATE_SKIP_SECONDS", "0.8"))
+    frame = int(0.03 * _SR)
+    hop = int(0.01 * _SR)
+    tail = audio_arr[int(skip * _SR):] if dur > skip else audio_arr[:0]
+    if len(tail) < frame:
+        logger.info(f"[Qwen3-ASR] 录音过短（{dur:.2f}s，剔除提示音后无有效音频），跳过转录")
+        return False
+    fr = []
+    for i in range(0, len(tail) - frame + 1, hop):
+        x = tail[i:i + frame]
+        fr.append(float(np.sqrt(np.mean(x * x))))
+    threshold = float(os.getenv("QWEN3_SPEECH_GATE_FRAME_THRESHOLD", "0.004"))
+    min_ratio = float(os.getenv("QWEN3_SPEECH_GATE_MIN_ACTIVE_RATIO", "0.03"))
+    ratio = float(np.mean([v > threshold for v in fr])) if fr else 0.0
+    if ratio < min_ratio:
+        logger.info(
+            f"[Qwen3-ASR] 未检测到有效语音（时长 {dur:.2f}s，活跃帧占比 {ratio:.2f} < {min_ratio:g}），跳过转录"
+        )
+        return False
+    return True
+
+
+def _drop_if_no_meaningful_text(text: str) -> str:
+    """丢弃仅含语气词/标点的结果（如短按误触时 Qwen3 输出的“嗯。”）。"""
+    if not text:
+        return ""
+    compact = re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
+    compact = re.sub(f"[{_FILLER_CHARS}]+", "", compact)
+    if not compact:
+        logger.info(f"[Qwen3-ASR] 丢弃无意义结果（仅语气词/标点）: {text!r}")
+        return ""
+    return text
 
 
 def make_local_processor(whisper_processor):

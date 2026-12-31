@@ -1020,6 +1020,14 @@ def _machine_label(model: str) -> str:
         new='            # 不再弹出“开始流式录音 / 设备已切换”通知（仅保留错误/断开提醒）\n\n',
         desc="recorder: suppress streaming start notifications",
     ),
+    # ---- 空结果静默跳过粘贴（短按误触 / 仅语气词 / 静音）----
+    dict(
+        file="main.py",
+        marker="未识别到有效语音",
+        old='        if error:\n            logger.error(f"{job.processor} 转录失败: {error}")\n            self._handle_transcription_failure(job, str(error))\n            return\n\n        # 转录后本地 LLM 精炼（可选；内部已兜底，失败原样返回，绝不卡听写）',
+        new='        if error:\n            logger.error(f"{job.processor} 转录失败: {error}")\n            self._handle_transcription_failure(job, str(error))\n            return\n\n        if not text:\n            # 短按误触 / 静音 / 仅语气词：静默跳过粘贴，不报错、不弹提示\n            logger.info("未识别到有效语音，跳过粘贴")\n            self.keyboard_manager.reset_state()\n            self._notify_status()\n            return\n\n        # 转录后本地 LLM 精炼（可选；内部已兜底，失败原样返回，绝不卡听写）',
+        desc="hub: silently skip empty transcription results",
+    ),
 
 ]
 
